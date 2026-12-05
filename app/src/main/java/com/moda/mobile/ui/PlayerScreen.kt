@@ -24,7 +24,6 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -71,7 +70,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -119,6 +117,7 @@ import com.moda.mobile.ui.player.PlayerEngines
 import com.moda.mobile.ui.player.PlayerErrorPane
 import com.moda.mobile.ui.player.PlayerPanel
 import com.moda.mobile.ui.player.QualitySheet
+import com.moda.mobile.ui.player.SeekPreviewBar
 import com.moda.mobile.ui.player.SpeedSheet
 import com.moda.mobile.ui.player.findActivity
 import com.moda.mobile.ui.theme.ModaColors
@@ -147,7 +146,7 @@ private const val ProgressReportMs = 1_000L
 private const val BufferingShowDelayMs = 400L
 
 /** 跳转提示与亮度/音量浮层的存活时间 */
-private const val SeekHintMs = 900L
+private const val SeekPreviewLingerMs = 900L
 private const val LevelHintMs = 800L
 private const val LockHintMs = 2_500L
 
@@ -240,28 +239,6 @@ private fun VideoSurface(
         )
     }
 }
-/** 双击快退/快进的居中反馈：一个方向箭头 + 累计跳转量（照搬 TV 端 SeekHint 的形态） */
-@Composable
-private fun SeekHint(accumMs: Long, modifier: Modifier = Modifier) {
-    val forward = accumMs >= 0
-    val seconds = (abs(accumMs) / 1000).toInt()
-    Box(modifier, contentAlignment = Alignment.Center) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = if (forward) "▶▶" else "◀◀",
-                style = ModaType.Body.copy(fontSize = 34.sp),
-                color = Color.White.copy(alpha = 0.92f),
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = stringResource(R.string.player_seek_seconds, seconds),
-                style = ModaType.Body.copy(fontSize = 24.sp),
-                color = Color.White.copy(alpha = 0.92f),
-            )
-        }
-    }
-}
-
 /** 缓冲指示器：半透明深色圆底 + 白色细环 + 90° 弧匀速转圈（900ms 一圈，同 TV 端） */
 @Composable
 private fun BufferingIndicator(modifier: Modifier = Modifier) {
@@ -443,8 +420,8 @@ fun PlayerScreen(
     // —— 手势状态 ——
     // 拖动期间为 true：进度预览不写回引擎，也不向上报进度
     var dragSeeking by remember { mutableStateOf(false) }
-    var seekAccumMs by remember { mutableLongStateOf(0L) }
-    var seekHintTick by remember { mutableIntStateOf(0) }
+    // 横滑进度浮层：拖动中显示，松手后再停留一小会儿（见下面的 LaunchedEffect）
+    var seekPreviewVisible by remember { mutableStateOf(false) }
     var brightness by remember { mutableFloatStateOf(0.5f) }
     var volume by remember { mutableFloatStateOf(0.5f) }
     var levelKind by remember { mutableStateOf<LevelKind?>(null) }
@@ -990,12 +967,11 @@ fun PlayerScreen(
         controlsVisible = false
     }
 
-    // 双击/横滑的跳转提示：1 秒内没有新的跳转就收走
-    LaunchedEffect(seekHintTick) {
-        if (seekHintTick == 0) return@LaunchedEffect
-        delay(SeekHintMs)
-        seekAccumMs = 0L
-        seekHintTick = 0
+    // 横滑进度浮层：拖动中常显，松手后停留一小会儿再收（拖动中这条协程直接返回，不会把浮层抢走）
+    LaunchedEffect(seekPreviewVisible, dragSeeking) {
+        if (!seekPreviewVisible || dragSeeking) return@LaunchedEffect
+        delay(SeekPreviewLingerMs)
+        seekPreviewVisible = false
     }
 
     // 亮度/音量浮层：松手后 800ms 收走（拖动期间 levelTick 不变，所以它是「松手才计时」）
@@ -1146,9 +1122,12 @@ fun PlayerScreen(
                                             }
                                             accumY = 0f
                                         } else {
-                                            // 拖动期间只做预览，不 seek：每帧 seek 会把播放器拖死
+                                            // 拖动期间只做预览，不 seek：每帧 seek 会把播放器拖死。
+                                            // **不要在这里 touchControls()**：横滑只是找位置，
+                                            // 不该顺带把底部那排功能按钮（下一集/倍速/选集/更多）
+                                            // 亮出来——那不是用户横滑要的东西（见 SeekPreviewBar）。
                                             dragSeeking = true
-                                            touchControls()
+                                            seekPreviewVisible = true
                                         }
                                     }
                                 }
@@ -1188,10 +1167,9 @@ fun PlayerScreen(
                                     if (targetMs != startMs) {
                                         engine.seekTo(targetMs)
                                         positionMs = targetMs
-                                        // 提示报的是实际位移：被片头片尾夹住时不报满额
-                                        seekAccumMs = targetMs - startMs
-                                        seekHintTick++
                                     }
+                                    // 浮层不立刻收：松手后还要让用户看清最终落点，
+                                    // 停留时长由 seekPreviewVisible 那条 LaunchedEffect 负责
                                     dragSeeking = false
                                 }
                                 if (axis == 2) levelTick++
@@ -1202,6 +1180,7 @@ fun PlayerScreen(
                                 // 拖动被取消（来电、切后台）不能把预览位置留在屏上
                                 if (axis == 1) {
                                     dragSeeking = false
+                                    seekPreviewVisible = false
                                     positionMs = engine.positionMs
                                 }
                                 if (axis == 2) levelTick++
@@ -1241,9 +1220,22 @@ fun PlayerScreen(
             }
         }
 
-        // 5) 双击/横滑的跳转反馈
-        if (seekHintTick > 0) {
-            SeekHint(accumMs = seekAccumMs, modifier = Modifier.fillMaxSize())
+        // 5) 横滑 seek 的独立进度浮层：不挂在底部控制条上，控制条收着时也看得见
+        //    （它排在控件层之前，所以底部控制条亮着时浮层会被排到按钮上方，不遮挡点击）
+        if (seekPreviewVisible) {
+            SeekPreviewBar(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        bottom = if (controlsVisible && playError == null) {
+                            ControlsBottomInset + 12.dp
+                        } else {
+                            24.dp
+                        },
+                    ),
+            )
         }
 
         // 6) 亮度/音量浮层

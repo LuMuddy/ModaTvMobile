@@ -114,6 +114,7 @@ import com.moda.mobile.ui.player.PlayerPanel
 import com.moda.mobile.ui.player.PlayerSheet
 import com.moda.mobile.ui.player.PlayerTopBar
 import com.moda.mobile.ui.player.QualitySheet
+import com.moda.mobile.ui.player.SeekPreviewBar
 import com.moda.mobile.ui.player.SheetOption
 import com.moda.mobile.ui.player.SpeedSheet
 import com.moda.mobile.ui.player.findActivity
@@ -145,7 +146,7 @@ private val CornerTouchSize = 44.dp
 private val PreviewControlsBottomInset = 64.dp
 
 /**
- * 手指移动超过这个距离才算纵滑，小于它仍然判单击（播放/暂停）。
+ * 手指移动超过这个距离才算拖动（横滑 seek / 纵滑亮度音量），小于它仍然判单击。
  *
  * 6dp 刻意**低于**系统的 touchSlop（手机上约 8dp）：这一格嵌在详情页的 LazyVerticalGrid 里，
  * 纵向手势同时被父亲的滚动容器盯着。child 在 Main 阶段先拿到事件，只有比滚动容器更早
@@ -159,6 +160,9 @@ private const val LevelDragHeightRatio = 0.6f
 
 /** 松手后指示器停留时长：拖完立刻消失等于没给反馈 */
 private const val LevelAutoHideMs = 800L
+
+/** 横滑 seek 松手后进度浮层继续停留的时长：让用户看清最终落点 */
+private const val SeekPreviewLingerMs = 700L
 
 /** 控件层无操作自动收起：与全屏播放页同一个 3 秒，用户不必学两套时序 */
 private const val ControlsAutoHideMs = 3000L
@@ -200,6 +204,15 @@ private enum class LevelKind { Brightness, Volume }
  * 否则同一部剧会有两个写者。
  * 全屏面板同样不碰内核/解码/片头片尾：那几项的生效路径要么重建引擎、要么写 DataStore，
  * 都不该从这一页发起（播放页路由还在，那些入口在那儿）。
+ *
+ * 手势（小屏与页内全屏同一段）：单击显隐控制层、双击播放/暂停、横滑预览后松手 seek、
+ * 纵滑左半屏亮度 / 右半屏音量。**拖动不再展开底部控制层**——找位置或调亮度音量都只出
+ * 自己的浮层（[SeekPreviewBar] / [LevelIndicator]），底部那排功能按钮不该被顺带翻出来。
+ * 横滑在松手前只改预览值，浮层与控制层互不依赖。
+ *
+ * 连播：任一一集播完都自动换下一集（小窗 / 页内全屏 / 独立播放页同一口径），
+ * 走的是页面既有的 [onSelectEpisode] 出口——本页换片源、保持当前布局，不跳播放页路由。
+ * 末集或拿不到集数表时停在最后一帧。
  *
  * 引擎只用 ExoPlayer：小屏不是排查解码问题的地方（换内核/软解是播放页的面板），
  * 起不来就给一块错误面板 + 重试，外加一个直链→HLS 的自动回退。
@@ -304,6 +317,15 @@ fun DetailPreviewPlayer(
     var hasPlayed by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
     var playError by remember(primaryUrl, attempt) { mutableStateOf<PlayerError?>(null) }
+    /**
+     * 自动连播去重：同一集只推进一次。
+     *
+     * 和播放页的 endedVid 是同一条思路——片尾回调可能重复（Exo 的 STATE_ENDED 之外，
+     * 片源真的播完时后续一跳也可能再报一次），不放闸门就会连跳两集。
+     * 换源（primaryUrl 变化）时复位：下一集播完照样要能继续往下走。
+     */
+    var endedIndex by remember { mutableIntStateOf(Int.MIN_VALUE) }
+    LaunchedEffect(primaryUrl) { endedIndex = Int.MIN_VALUE }
     var speed by remember { mutableFloatStateOf(1f) }
     var speedSheetVisible by remember { mutableStateOf(false) }
 
@@ -347,6 +369,9 @@ fun DetailPreviewPlayer(
     // 拖动中只改预览值，松手才 seek：拖动时每帧 seek 会把播放器拖到卡死
     var scrubbing by remember { mutableStateOf(false) }
     var scrubMs by remember { mutableLongStateOf(0L) }
+    // 横滑 seek（画面手势，不是底行 Slider 那条）：拖动期间暂停轮询覆盖预览位置
+    var swipeSeeking by remember { mutableStateOf(false) }
+    var seekPreviewVisible by remember { mutableStateOf(false) }
 
     /**
      * 引擎来自 [PlaybackSession]，不再由本组件自己 new：点全屏后这一格被拆掉、播放页挂载，
@@ -413,8 +438,15 @@ fun DetailPreviewPlayer(
     // 但跨重组的"最新参数"仍要经 rememberUpdatedState，否则回调会用到旧回调/旧地址
     val brightnessNow by rememberUpdatedState(brightness)
     val volumeNow by rememberUpdatedState(volume)
+    val positionNow by rememberUpdatedState(positionMs)
+    val durationNow by rememberUpdatedState(durationMs)
     val preferHlsNow by rememberUpdatedState(preferHls)
     val hlsNow by rememberUpdatedState(hlsUrl)
+    // 自动连播要读"此刻"的集数表 / 集号 / 回调：Listener 只在换引擎时重建，
+    // 直接捕获组合期参数会让它在换集后仍按上一集的 index 找下一集
+    val episodesNow by rememberUpdatedState(episodes)
+    val episodeIndexNow by rememberUpdatedState(episodeIndex)
+    val onSelectEpisodeNow by rememberUpdatedState(onSelectEpisode)
 
     fun applyBrightness(value: Float) {
         brightness = value
@@ -521,8 +553,17 @@ fun DetailPreviewPlayer(
             }
 
             override fun onEnded() {
-                // 小屏播完就停在最后一帧：连播/换集是全屏页的事，这里不自己推进
                 setPlayingState(false)
+                // 多集自动连播：小窗 / 页内全屏 / 独立播放页三处同一套口径
+                //（用户明确要求「所有播放界面」都连播，所以这里不再按 fullscreen 分支）。
+                // 下一集仍然走页面的既有出口 onSelectEpisode：本页换片源、保持当前布局，
+                // 不 push 播放页路由——否则用户会突然被拽进横屏，返回时全屏状态也丢了。
+                val index = episodeIndexNow
+                // -1 = 这部剧没有集数表（上游没返回）：没有"下一集"可言
+                if (index < 0 || endedIndex == index) return
+                endedIndex = index
+                val next = episodesNow.firstOrNull { it.index == index + 1 }
+                if (next != null) onSelectEpisodeNow(next)
             }
 
             override fun onError(error: PlayerError) {
@@ -592,6 +633,12 @@ fun DetailPreviewPlayer(
         delay(LevelAutoHideMs)
         levelKind = null
     }
+    // 横滑进度浮层：拖动中常显，松手后停留一会儿再收（拖动期间这条协程直接返回，不会抢走浮层）
+    LaunchedEffect(seekPreviewVisible, swipeSeeking) {
+        if (!seekPreviewVisible || swipeSeeking) return@LaunchedEffect
+        delay(SeekPreviewLingerMs)
+        seekPreviewVisible = false
+    }
 
     // 锁定时单击整屏：给一个可见的解锁出口，2.5 秒后自己收
     LaunchedEffect(lockHintTick) {
@@ -605,8 +652,12 @@ fun DetailPreviewPlayer(
 
     // 控制层 3 秒无操作自动收起。面板开着时不收：那会儿用户在看面板，
     // 收起只会让关掉面板后这一格变成"什么都没有"。
-    LaunchedEffect(controlsVisible, controlsTick, castSheetVisible, speedSheetVisible, panel) {
-        if (!controlsVisible || castSheetVisible || speedSheetVisible || panel != null) return@LaunchedEffect
+    // swipeSeeking 也参与：手指按在画面上拖动时，不能把已经亮着的控制层从手指底下收走；
+    // 但拖动**不会**让它出现——它只是"不收起"，不是"唤出"。
+    LaunchedEffect(controlsVisible, controlsTick, castSheetVisible, speedSheetVisible, panel, swipeSeeking) {
+        if (!controlsVisible || castSheetVisible || speedSheetVisible || panel != null || swipeSeeking) {
+            return@LaunchedEffect
+        }
         delay(ControlsAutoHideMs)
         controlsVisible = false
     }
@@ -699,11 +750,12 @@ fun DetailPreviewPlayer(
             .hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    // 进度轮询：拖动期间不覆盖预览值，其余时间跟随引擎（PlayerEngine 只有 getter）
+    // 进度轮询：拖动期间（底行 Slider 或画面横滑）不覆盖预览值，其余时间跟随引擎
+    //（PlayerEngine 只有 getter）
     LaunchedEffect(engine) {
         val e = engine ?: return@LaunchedEffect
         while (true) {
-            if (!scrubbing) positionMs = e.positionMs
+            if (!scrubbing && !swipeSeeking) positionMs = e.positionMs
             durationMs = e.durationMs
             delay(500)
         }
@@ -726,6 +778,15 @@ fun DetailPreviewPlayer(
         ""
     }
     val castTitle = if (episodeLabel.isNotBlank()) title + " · " + episodeLabel else title
+
+    /**
+     * 下一集：与独立播放页同一口径——[Episode.index] 是 0 基下标，取 index == 当前集 + 1。
+     * 拿不到（末集 / 集数表还没到 / index = -1）就是 null，底栏那颗按钮据此置灰；
+     * 真正的切集仍走页面既有的 onSelectEpisode（本页换片源），不另造一套。
+     */
+    val nextEpisode = remember(episodes, episodeIndex) {
+        if (episodeIndex < 0) null else episodes.firstOrNull { it.index == episodeIndex + 1 }
+    }
 
     /** 投屏的唯一出口。地址优先级：MP4 直链 → HLS，各试一次 */
     fun startCast(device: CastDevice) {
@@ -885,15 +946,18 @@ fun DetailPreviewPlayer(
             bottomRatio = settings.bottomRatio,
         )
 
-        // 2) 手势层：**一段** pointerInput，单击与纵滑在同一段里分派。
+        // 2) 手势层：**一段** pointerInput，单击 / 横滑 seek / 纵滑亮度音量在同一段里分派。
         //    不叠 detectTapGestures + detectDragGestures 两个检测器——它们互不知情，
         //    谁先拿到同一次按下取决于注册顺序，正是 AGENTS.md 里禁止的「两套手势抢同一片区域」。
         //    排在四角按钮之前：Compose 的命中测试是"后画的先拿到"，所以返回/投屏/倍速/全屏
         //    永远优先吃掉触摸；awaitFirstDown 只接未被消费的按下，按在按钮上不会顺带暂停画面。
         //    单击 = 显隐控制层（小屏与页内全屏**同一段手势**：小屏的播放/暂停在底行那颗按钮上，
         //    不再兼做单击，见 AGENTS.md「触摸纪律」）。
-        //    只做纵滑，不做双击快进、不做横滑 seek——小屏和详情页的纵向滚动共用一块屏幕，
-        //    再叠一条横向手势就会和"选下一集要往下滑"互相抢。
+        //    横滑 seek 现在真的做了：这一页的横向没有别的接收者（详情页只纵向滚动，
+        //    选集轨道在播放器之外），原来"只做纵滑"的结果就是横向拖动被当成一次单击，
+        //    松手反而把底部控制层翻出来——既没找到位置，又挡住了画面。
+        //    横滑与纵滑都**不 touchControls()**：找位置 / 调亮度音量都不该顺带展开
+        //    底部那排功能按钮（用户要求「和底部的功能没关系，不是每次都显示」）。
         if (interactive) {
             Box(
                 Modifier
@@ -904,10 +968,14 @@ fun DetailPreviewPlayer(
                         val slop = DragSlop.toPx()
                         awaitEachGesture {
                             val down = awaitFirstDown()
+                            var accumX = 0f
                             var accumY = 0f
-                            var dragging = false
+                            // 0 = 方向未定；1 = 横滑 seek；2 = 纵滑亮度/音量
+                            var axis = 0
                             var kind: LevelKind? = null
                             var level = 0f
+                            var seekStartMs = 0L
+                            var seekTargetMs = 0L
                             var lifted = false
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -917,67 +985,105 @@ fun DetailPreviewPlayer(
                                     break
                                 }
                                 if (!change.pressed) break
-                                accumY += change.positionChange().y
-                                if (!dragging) {
-                                    if (abs(accumY) <= slop) continue
-                                    dragging = true
-                                    // 拖动也算"一次交互"：控制层跟着出来，并把 3 秒计时重置
-                                    touchControls()
-                                    // 判定用**手势起点**的 x（down.position），不是实时 x：
-                                    // 手指在拖动中越过中线，不该把"正在调音量"改成"正在调亮度"
-                                    kind = if (down.position.x < size.width / 2f) {
-                                        LevelKind.Brightness
+                                val delta = change.positionChange()
+                                accumX += delta.x
+                                accumY += delta.y
+                                if (axis == 0) {
+                                    if (abs(accumX) <= slop && abs(accumY) <= slop) continue
+                                    axis = if (abs(accumX) >= abs(accumY)) 1 else 2
+                                    if (axis == 1) {
+                                        // 拖动期间只预览、不 seek：每帧 seek 会把播放器拖死
+                                        seekStartMs = positionNow
+                                        seekTargetMs = seekStartMs
+                                        swipeSeeking = true
+                                        seekPreviewVisible = true
+                                        accumX = 0f
                                     } else {
-                                        LevelKind.Volume
+                                        // 判定用**手势起点**的 x（down.position），不是实时 x：
+                                        // 手指在拖动中越过中线，不该把"正在调音量"改成"正在调亮度"
+                                        kind = if (down.position.x < size.width / 2f) {
+                                            LevelKind.Brightness
+                                        } else {
+                                            LevelKind.Volume
+                                        }
+                                        level = if (kind == LevelKind.Brightness) brightnessNow else volumeNow
+                                        accumY = 0f
                                     }
-                                    level = if (kind == LevelKind.Brightness) brightnessNow else volumeNow
-                                    accumY = 0f
                                 }
                                 // 到这里这一句手势归拖动所有：consume 掉，别让详情页的纵向滚动
                                 // 同时把整页拖着走
                                 change.consume()
-                                // 0.6 屏高 ≈ 满量程：物理距离与 0..1 成正比，贴着底部也调得动
-                                level = (level - accumY / (size.height * LevelDragHeightRatio))
-                                    .coerceIn(0f, 1f)
-                                accumY = 0f
-                                val current = kind
-                                if (current != null) {
-                                    levelKind = current
-                                    levelValue = level
-                                    if (current == LevelKind.Brightness) {
-                                        applyBrightness(level)
-                                    } else {
-                                        applyVolume(level)
+                                when (axis) {
+                                    // 横滑：全宽 = 整片时长，物理距离与片长成正比，长片也滑得动
+                                    1 -> {
+                                        val dur = durationNow
+                                        if (dur > 0L) {
+                                            val frac = (accumX / size.width).coerceIn(-1f, 1f)
+                                            seekTargetMs = (seekStartMs + (frac * dur).toLong())
+                                                .coerceIn(0L, dur)
+                                            positionMs = seekTargetMs
+                                        }
+                                    }
+                                    // 纵滑：0.6 屏高 ≈ 满量程：物理距离与 0..1 成正比，贴着底部也调得动
+                                    2 -> {
+                                        level = (level - accumY / (size.height * LevelDragHeightRatio))
+                                            .coerceIn(0f, 1f)
+                                        accumY = 0f
+                                        val current = kind
+                                        if (current != null) {
+                                            levelKind = current
+                                            levelValue = level
+                                            if (current == LevelKind.Brightness) {
+                                                applyBrightness(level)
+                                            } else {
+                                                applyVolume(level)
+                                            }
+                                        }
                                     }
                                 }
                             }
                             // 抬手时还没越过斜率 = 一次"点"：再按双击窗口分两种。
-                            // **纵滑优先**：一旦越过 slop 就是拖动，既不切显隐也不算单击。
+                            // **拖动优先**：一旦越过 slop 就是拖动，既不切显隐也不算单击。
                             // 手势被系统打断（来电/划走）不算单击，只有真的"抬起"才动作。
-                            if (dragging) {
-                                levelTick++
-                            } else if (lifted) {
-                                val now = SystemClock.uptimeMillis()
-                                if (now - lastTapAt <= DoubleTapMs) {
-                                    // 双击 = 播放/暂停。暂停后画面中央留一颗播放键（见下面那一层），
-                                    // 所以这里不再需要"亮一下就消失"的图标。
-                                    // 锁定态也照样能双击播放/暂停（用户要求：锁只挡误触，
-                                    // 不挡"我就要暂停一下"这个明确动作）
-                                    lastTapAt = 0L
-                                    tapJob?.cancel()
-                                    togglePlay()
-                                } else {
-                                    // 单击：先看锁没锁。锁着就给解锁入口（整屏只有它），
-                                    // 没锁才做控制层显隐**取反**。
-                                    // 未上锁这条路得先等一个双击窗口，不等的话每次双击都会先闪一下控制层
-                                    lastTapAt = now
-                                    tapJob?.cancel()
-                                    if (locked) {
-                                        lockHintTick++
+                            when (axis) {
+                                1 -> {
+                                    if (lifted) {
+                                        if (seekTargetMs != seekStartMs) {
+                                            engine?.seekTo(seekTargetMs)
+                                            positionMs = seekTargetMs
+                                        }
                                     } else {
-                                        tapJob = scope.launch {
-                                            delay(DoubleTapMs)
-                                            if (controlsVisible) controlsVisible = false else touchControls()
+                                        // 被系统打断：丢弃预览值，轮询下一拍会跟回引擎位置
+                                        positionMs = engine?.positionMs ?: positionMs
+                                    }
+                                    swipeSeeking = false
+                                }
+
+                                2 -> levelTick++
+
+                                else -> if (lifted) {
+                                    val now = SystemClock.uptimeMillis()
+                                    if (now - lastTapAt <= DoubleTapMs) {
+                                        // 双击 = 播放/暂停。暂停后画面中央留一颗播放键（见下面那一层），
+                                        // 所以这里不再需要"亮一下就消失"的图标。
+                                        // 锁定态也照样能双击播放/暂停（用户要求：锁只挡误触，
+                                        // 不挡"我就要暂停一下"这个明确动作）
+                                        lastTapAt = 0L
+                                        tapJob?.cancel()
+                                        togglePlay()
+                                    } else {
+                                        // 单击：先看锁没锁。锁着就给解锁入口（整屏只有它），
+                                        // 没锁才做控制层显隐**取反**。
+                                        // 未上锁这条路得先等一个双击窗口，不等的话每次双击都会先闪一下控制层
+                                        lastTapAt = now
+                                        tapJob?.cancel()
+                                        if (locked) {
+                                            lockHintTick++
+                                        } else {
+                                            tapJob = scope.launch {
+                                                delay(DoubleTapMs)
+                                                if (controlsVisible) controlsVisible = false else touchControls()
+                                            }
                                         }
                                     }
                                 }
@@ -1197,11 +1303,11 @@ fun DetailPreviewPlayer(
                         togglePlay()
                         touchControls()
                     },
-                    // 下一集**恒置灰**：换集 = 换地址 = 换源，而换源必然重建引擎，
-                    // 本轮明令"引擎与 Surface 都不许动"，所以这颗按钮在这里不承担切集
-                    // （切集的正路是选集轨道 / 选集面板 → 本页换片源）
-                    onNextEpisode = {},
-                    nextEpisodeEnabled = false,
+                    // 下一集：与选集面板/选集轨道走同一条出口（本页换片源，保持当前布局）。
+                    // 换源确实会重建引擎，但那是"这一页换集"的既定路径（引擎由 PlaybackSession
+                    // 统一收尾），不会换页面、也不会退出全屏；末集 / 拿不到集数表时置灰。
+                    onNextEpisode = { nextEpisode?.let(onSelectEpisode) },
+                    nextEpisodeEnabled = nextEpisode != null,
                     // 拖动预览由 PlayerBottomBar 自己画（它内部有 dragging 状态），这里只重置收起计时
                     onSeekPreview = { touchControls() },
                     onSeekCommit = { ms ->
@@ -1388,6 +1494,26 @@ fun DetailPreviewPlayer(
         // 7) 纵滑指示：图标 + 百分比，松手 800ms 后收掉
         levelKind?.let { kind ->
             LevelIndicator(kind = kind, value = levelValue, modifier = Modifier.fillMaxSize())
+        }
+
+        // 7b) 横滑 seek 的独立进度浮层：**不依赖底部控制层**——控制条收着也看得见。
+        //     控制条亮着时浮层抬到它上面，避免压住进度条/按钮；它没有 pointerInput，
+        //     所以不会抢走底栏的点击。
+        if (seekPreviewVisible) {
+            SeekPreviewBar(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .zIndex(2.5f)
+                    .padding(
+                        bottom = when {
+                            fullscreen && controlsVisible && !locked -> ControlsBottomInset + 12.dp
+                            !fullscreen && controlsVisible -> PreviewControlsBottomInset + 12.dp
+                            else -> 24.dp
+                        },
+                    ),
+            )
         }
 
         // 8) 两块面板。PlayerSheet 用的是 ModalBottomSheet（挂在窗口上），

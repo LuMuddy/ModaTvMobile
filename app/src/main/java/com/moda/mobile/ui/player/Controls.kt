@@ -171,6 +171,58 @@ fun panelLabel(panel: PlayerPanel): String = when (panel) {
     PlayerPanel.More -> stringResource(R.string.m_player_more)
 }
 
+/**
+ * 横滑 seek 的独立进度浮层：**不挂在底部控制条上**。
+ *
+ * 为什么单独做一条而不是直接把底部控制层亮出来：底部那一排是「播放/暂停 · 下一集 ·
+ * 倍速 · 选集 · 更多」的功能入口，用户横滑只是想找位置，并不想点功能；每次横滑都弹整条
+ * 控制带，等于用一次找位置换来一次遮挡画面的功能面板（用户原话：「和那个底部的功能没关系，
+ * 不是每次都会显示」）。这里只画两样东西：目标时间 / 总时长，以及一根 3dp 的细进度条。
+ *
+ * 时间文案与底栏进度条同一拼法（`当前 / 总长`），不新增资源键。
+ */
+@Composable
+fun SeekPreviewBar(
+    positionMs: Long,
+    durationMs: Long,
+    modifier: Modifier = Modifier,
+) {
+    val total = durationMs.coerceAtLeast(1L)
+    val fraction = (positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier
+                // 固定一条窄胶囊：宽度跟着屏幕跑会变成横屏上一根半屏长的黑条
+                .width(260.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xB3000000))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Text(
+                text = formatClock(positionMs) + " / " + formatClock(durationMs),
+                style = ModaType.Caption,
+                color = Color.White,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(8.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color(0x59FFFFFF)),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(fraction)
+                        .height(3.dp)
+                        .background(ModaColors.Accent),
+                )
+            }
+        }
+    }
+}
+
 /** 毫秒转 时:分:秒 / 分:秒（与 TV 端 Osd.formatClock 同一份实现） */
 fun formatClock(ms: Long): String {
     val total = (ms.coerceAtLeast(0L) / 1000f).roundToLong()
