@@ -59,6 +59,32 @@ private val imageCache = object : LruCache<String, Bitmap>(64 * 1024) {
  */
 private const val MAX_DECODE_EDGE = 1280
 
+/**
+ * 封面提宽：上游 v.qq.com 给的 `smallCoverPic` 自带 `?imageMogr2/thumbnail/175x`，
+ * 实测出图只有 175×245 / 32KB。首页是 3 列，卡宽 (411dp-32-24)/3≈118dp，在 560dpi 屏上
+ * 是 415px——175px 的源图铺上去就是 2.4 倍双线性放大，一屏字全是糊的。解码上限救不了：
+ * 采样比只能往下减，造不出像素。
+ *
+ * 只放大、不缩小：`coverPic` 那类主视觉带的是 `thumbnail/1800x`，把它降到 480 才是事故。
+ *
+ * 为什么归一化放在加载器而不是解析层：历史 / 收藏 / 首页缓存（[com.moda.mobile.data.local]）
+ * 里存的是**写入当时**的 URL，老记录里躺的还是 175x；改解析入口只对新数据生效，
+ * 放这里一处就能覆盖首页、搜索、历史、收藏所有来源，也不用清缓存。
+ *
+ * 480x 实测 480×671 / 156KB：覆盖 415px 需求还有余量，一屏 15 张约 2.3MB，64MB 缓存无压力。
+ * TV 端要 720x 是因为它五列卡宽 720px，手机 3 列用不上。
+ */
+private const val COVER_TARGET_WIDTH = 480
+
+private val THUMB_WIDTH = Regex("imageMogr2/thumbnail/(\\d+)x")
+
+private fun normalizeCoverUrl(url: String): String {
+    val m = THUMB_WIDTH.find(url) ?: return url
+    val w = m.groupValues[1].toIntOrNull() ?: return url
+    if (w >= COVER_TARGET_WIDTH) return url
+    return url.replaceRange(m.range, "imageMogr2/thumbnail/${COVER_TARGET_WIDTH}x")
+}
+
 private suspend fun loadBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
     imageCache.get(url)?.let { return@withContext it }
     runCatching {
@@ -105,9 +131,11 @@ fun RemoteImage(
     // 同步先探一次内存缓存。Lazy 网格回收后重建时 produceState 的初值恒为 null，
     // 即便图早就在缓存里也要等一次协程调度；那一帧会先画成文字色块，
     // 视觉上就是「滑下去再滑回来，图片闪成文字又变回图片」。同步命中即可不闪。
-    val cached = remember(url) { if (url.isBlank()) null else imageCache.get(url) }
-    val bitmap by produceState<Bitmap?>(initialValue = cached, url, cid) {
-        value = if (url.isBlank()) null else loadBitmap(url)
+    // 命中缓存与请求都用归一化后的 URL，否则同一张图会按 175x / 480x 各存一份
+    val src = remember(url) { if (url.isBlank()) url else normalizeCoverUrl(url) }
+    val cached = remember(src) { if (src.isBlank()) null else imageCache.get(src) }
+    val bitmap by produceState<Bitmap?>(initialValue = cached, src, cid) {
+        value = if (src.isBlank()) null else loadBitmap(src)
     }
     val current = bitmap
     // 只在「有图/无图」状态真正翻转时回调一次，避免每次重组都触发

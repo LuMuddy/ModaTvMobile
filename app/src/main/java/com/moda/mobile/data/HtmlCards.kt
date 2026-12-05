@@ -24,8 +24,11 @@ import com.moda.mobile.model.VideoItem
  * 字段口径：
  * - 标题用 mzTitle / sourceTitle，不用 title —— HTML 里的 title 混着
  *   「会员拍脸图（中心）」这类 UI 文案，拿它当剧名会直接把角标文字画到卡片上。
- * - cover 用 smallCoverPic（竖版海报，与卡片 3:4 裁切一致）；
- *   coverPic 是 1920x800 的横版主视觉，不是同一张构图。
+ * - cover 用 smallCoverPic（竖版海报，与卡片 3:4 裁切一致）；coverPic 是 1920x800 的
+ *   横版主视觉，不是同一张构图，只作兜底。注意 smallCoverPic 自带
+ *   `?imageMogr2/thumbnail/175x`（实测出图 175×245，铺到 3 列卡片的 415px 就是糊图），
+ *   尺寸提宽由 `RemoteImage` 的加载器负责——**不要在这里二次改写 URL**：历史 / 收藏 /
+ *   首页缓存里躺的是写入当时的 URL，只有加载器那一处才能覆盖所有来源。
  * - vid 用 playVid：卡片主视觉要靠它拼横版剧照，不填就只能退回竖版图。
  */
 internal object HtmlCards {
