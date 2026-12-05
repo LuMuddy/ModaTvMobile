@@ -155,7 +155,7 @@ ui/*Screen.kt ──▶ MainViewModel ──▶ Repo ──▶ Api / CarouselSou
   scope 取值：`home` `search` `detail` `player` `settings` `auth` `data` `model` `ui` `docs` `build` `ci`。
 - 一次提交只做一件事；格式化与逻辑改动不混在同一个提交里。
 - 发版说明（`docs/release-notes/v<版本>.md`）是给用户看的更新日志：只写用户能感知的变化，
-  用 `1、…` / `2、…` 编号、一条一句话，别写实现细节（完整格式见 CONTRIBUTING.md「发版说明」）。
+  用 `1、…` / `2、…` 编号、一条一句话，开头不写「xxx 版本」标题行，别写实现细节（完整格式见 CONTRIBUTING.md「发版说明」）。
 - 改动后至少跑通 `./gradlew assembleDebug`，再用 `adb install` 装到设备上**手动走查涉及的那条触摸路径**。
   本项目没有单元测试，手动走查就是功能验收的唯一手段。
 - **不要提交** `local.properties`、`.idea/`、`build/`、任何真实 token / 授权码 / 指纹。
