@@ -91,6 +91,21 @@ fun AppRoot() {
     val session by vm.authSession.collectAsStateWithLifecycle()
     val exitApp: () -> Unit = { context.exitApp() }
 
+    // 仅 debug：无扫码环境下用 intent 深链直接进某部剧（--es dbg_cid / --es dbg_vid），
+    // 便于在模拟器上走查播放/分片。release 里 BuildConfig.DEBUG=false，整段不生效。
+    var debugIntentHandled by remember { mutableStateOf(false) }
+    LaunchedEffect(vm.authReady, session) {
+        if (!BuildConfig.DEBUG || debugIntentHandled) return@LaunchedEffect
+        if (!vm.authReady || session == null) return@LaunchedEffect
+        val act = generateSequence(context as Context?) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>().firstOrNull()
+        val cid = act?.intent?.getStringExtra("dbg_cid")?.trim().orEmpty()
+        if (cid.isBlank()) return@LaunchedEffect
+        debugIntentHandled = true
+        val vid = act?.intent?.getStringExtra("dbg_vid")?.trim().orEmpty()
+        if (vid.isBlank()) vm.push(Dest.Detail(cid, "")) else vm.push(Dest.Player(cid, vid, "", 0))
+    }
+
     // —— 下面三样是「更新检查」的全部运行时依赖，故意挂在授权门之外 ——
     //
     // 它们原来长在 AuthorizedContent 里，只有已授权、界面真的上屏了才跑。
@@ -874,6 +889,7 @@ private fun DetailRoute(vm: MainViewModel, dest: Dest.Detail) {
         previewTiers = vm.detailPreviewTiers,
         previewTier = vm.detailPreviewTier,
         onSelectPreviewTier = vm::selectDetailPreviewTier,
+        onAdvancePreviewSegment = vm::advanceDetailPreviewSegment,
         // 小屏弹幕：窗口只服务详情页那一格（与播放页的 danmakuWindow 分开，
         // 两者 vid 不同，混用会互相清空）。位置由播放器自己的轮询回调。
         danmaku = vm.previewDanmakuWindow,
@@ -941,6 +957,11 @@ private fun PlayerRoute(vm: MainViewModel) {
             onSelectEpisode = { episode -> vm.selectEpisodeFromPlayer(state.cid, episode) },
             // 换集期间这一页不卸载：只在画面上叠一个"切换中"（见 MainViewModel.startPlayer）
             switching = state.switching,
+            // 分片档：当前片/总片数/每片时长（仅用于整集时间换算与自动接片，不展示）
+            isSeg = state.isSeg,
+            seg = state.seg,
+            segTotal = state.segTotal,
+            segDurs = state.segDurs,
         )
     }
 }

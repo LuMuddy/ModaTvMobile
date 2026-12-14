@@ -182,6 +182,13 @@ private fun coreKeyOf(core: PlayerCore): String = when (core) {
     PlayerCore.Exo -> "exo"
 }
 
+/** 前 [seg]-1 片累计时长（ms），与 MainViewModel 的分片换算同一口径 */
+private fun segOffsetMsOf(segs: List<Double>, seg: Int): Long {
+    var sum = 0.0
+    for (i in 0 until (seg - 1).coerceAtLeast(0).coerceAtMost(segs.size)) sum += segs[i]
+    return (sum * 1000).toLong()
+}
+
 /** 纵向拖动调的是亮度还是音量 */
 private enum class LevelKind { Brightness, Volume }
 
@@ -358,12 +365,26 @@ fun PlayerScreen(
     onSelectEpisode: (Episode) -> Unit = {},
     // 换集进行中：旧画面留在屏上，只叠一个转圈（见 MainViewModel.startPlayer 的原地换流）
     switching: Boolean = false,
+    // ---- 分片档（普通整片 isSeg=false，其余字段不参与）----
+    // 当前是否分片档、第几片（1 起）、总片数、每片时长（秒）。
+    // 分片对用户完全透明：这些只用于把片内进度换算成整集进度、自动接片，不显示任何分片 UI。
+    isSeg: Boolean = false,
+    seg: Int = 1,
+    segTotal: Int = 0,
+    segDurs: List<Double> = emptyList(),
 ) {
     val context = LocalContext.current
     val activity = remember(context) { findActivity(context) }
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
+
+    // 分片档：当前片之前的累计时长（片内→整集），以及整集总时长。
+    // 普通整片两者都退化成 0，下面所有换算即恒等，不影响原逻辑。
+    val segBaseMs = if (isSeg) segOffsetMsOf(segDurs, seg) else 0L
+    val segWholeMs = if (isSeg && segDurs.size >= segTotal) (segDurs.sum() * 1000).toLong() else 0L
+    /** 整集时间 → 当前片的片内时间（普通整片原样返回） */
+    fun localOf(wholeMs: Long): Long = if (isSeg) (wholeMs - segBaseMs).coerceAtLeast(0L) else wholeMs
 
     // 重试即换 key 重建引擎：播放器进入错误态后内部状态不可靠（同 TV 端）
     var attempt by remember { mutableIntStateOf(0) }
@@ -385,7 +406,8 @@ fun PlayerScreen(
         }
     }
 
-    var positionMs by remember { mutableLongStateOf(startPositionMs) }
+    // startPositionMs 是**片内**起点；屏上显示的时间统一按整集口径，所以初值要加回前几片
+    var positionMs by remember { mutableLongStateOf(segBaseMs + startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     // 只存错误码：文案在渲染点按当前语言取
     var playError by remember(url, attempt) { mutableStateOf<PlayerError?>(null) }
@@ -432,6 +454,9 @@ fun PlayerScreen(
     // 若直接捕获 positionMs/durationMs，拖动过程中它们一直是旧的
     val positionNow by rememberUpdatedState(positionMs)
     val durationNow by rememberUpdatedState(durationMs)
+    // 手势回调活在 pointerInput 协程里，只在 locked/panel 变化时重启；
+    // 换片会改变 segBaseMs，若直接捕获组合时的值，第 2 片的拖动会按第 1 片的偏移去 seek
+    val segBaseNow by rememberUpdatedState(segBaseMs)
     val brightnessNow by rememberUpdatedState(brightness)
     val volumeNow by rememberUpdatedState(volume)
 
@@ -508,7 +533,10 @@ fun PlayerScreen(
     val engine = remember(playUrl, attempt, effectiveCore, hardware) {
         PlaybackSession.acquire(
             context = context,
-            vid = currentEpisodeVid,
+            // 分片档：把片号并进「流身份」。PlaybackSession 对「同一 vid 换地址」会沿用旧引
+            // 擎当前进度续播（切清晰度/换内核要的正是这个）；但换片不是续播，新片必须从片头
+            // (=0) 起。vid 里带上片号，换片时身份不同，acquire 才会用调用方给的 startMs。
+            vid = if (isSeg) "$currentEpisodeVid#$seg" else currentEpisodeVid,
             url = playUrl,
             hls = useHls,
             startMs = resumeFrom,
@@ -523,8 +551,9 @@ fun PlayerScreen(
      * key 必须取「这一集的身份」而不是「这次播放的参数」：切清晰度会把 startPositionMs
      * 改写成当前进度（VM 的 changeTier），那时它必然 > 0，同一集播到一半就突然变成「播过」。
      */
-    val initialStartMs = remember(cid, episodeLabel) { startPositionMs }
-    val hasPlayedBefore = initialStartMs >= HasPlayedThresholdMs
+    // 「这一集以前播过吗」按整集位置判断：分片档第 2 片的片内 0 秒不等于「没播过」
+    val initialStartWholeMs = remember(cid, episodeLabel) { segBaseMs + startPositionMs }
+    val hasPlayedBefore = initialStartWholeMs >= HasPlayedThresholdMs
 
     /**
      * 下一集：口径与 MainViewModel 的 nextEpisode 完全一致——[Episode.index] 是 0 基下标，
@@ -592,7 +621,8 @@ fun PlayerScreen(
     }
 
     fun recordMark(isIntro: Boolean) {
-        val now = engine.positionMs
+        // 片头/片尾按**整集**时间记录（按 cid 存、不分集）：分片档要把前面各片时长加回来
+        val now = segBaseMs + engine.positionMs
         // 0 秒没有意义：既不能当标记跳，写进去也只是个空记录
         if (now <= 0L) return
         marks = if (isIntro) marks.copy(introMs = now) else marks.copy(outroMs = now)
@@ -845,7 +875,12 @@ fun PlayerScreen(
                 val last = engine.positionMs
                 val dur = engine.durationMs
                 if (last > 0L) resumeFrom = last
-                onProgress(resumeFrom, dur)
+                // 上报给 VM 的是**整集**进度（分片档把片内位置加回前几片），
+                // resumeFrom 仍存片内位置给引擎重建用。
+                onProgress(
+                    segBaseMs + (if (last > 0L) last else resumeFrom),
+                    if (segWholeMs > 0L) segWholeMs else dur,
+                )
             }
             // 只摘自己装的那一个 listener：退回详情页时小屏可能已经装上了它自己的，
             // 直接置 null 会把对方的回调抹掉（两者挂载/卸载顺序不保证）
@@ -891,15 +926,22 @@ fun PlayerScreen(
         // 本集是否已经上报过完成；幂等的权威闸门在 VM 的 completedVids
         var completedReported = false
         while (true) {
+            // 引擎给的是**片内**进度；对上层（OSD/弹幕/完成线/片头片尾跳过）统一换整集时间。
+            // 普通整片 segBaseMs/segWholeMs 都为 0，下面就是原样。
+            val engPos = engine.positionMs
+            val engDur = engine.durationMs
             // 拖动预览期间不覆盖 positionMs：屏上要显示手指指到的地方
             if (!dragSeeking) {
-                positionMs = engine.positionMs
+                positionMs = segBaseMs + engPos
             }
-            durationMs = engine.durationMs
+            durationMs = if (segWholeMs > 0L) segWholeMs else engDur
 
-            if (durationMs > 0L && !dragSeeking) {
+            // 判「引擎已就绪」必须用 engDur：分片档的整集时长 segWholeMs 一开始就 >0，
+            // 拿它当就绪信号会让片头 seek 在 prepare 之前打空，之后 introDone 置位就再也不跳了。
+            if (engDur > 0L && !dragSeeking) {
+                val markDurMs = if (segWholeMs > 0L) segWholeMs else engDur
                 // 片头先算，它还要给片尾当参照（片尾不能压在片头 MIN_GAP_MS 以内）
-                val effectiveIntro = IntroOutroRules.effectiveIntro(liveMarks.introMs, durationMs)
+                val effectiveIntro = IntroOutroRules.effectiveIntro(liveMarks.introMs, markDurMs)
 
                 if (skipIntro && !introDone) {
                     introDone = true
@@ -909,7 +951,8 @@ fun PlayerScreen(
                             effectiveIntroMs = effectiveIntro,
                         )
                     ) {
-                        engine.seekTo(effectiveIntro)
+                        // 片头标记是整集时间；seek 目标要换回当前片的片内位置
+                        engine.seekTo(localOf(effectiveIntro))
                         positionMs = effectiveIntro
                     }
                 }
@@ -918,7 +961,7 @@ fun PlayerScreen(
                 val outro = if (skipOutro) {
                     IntroOutroRules.effectiveOutroWithIntro(
                         recordedMs = liveMarks.outroMs,
-                        durationMs = durationMs,
+                        durationMs = markDurMs,
                         introMs = effectiveIntro,
                     )
                 } else {
@@ -932,14 +975,14 @@ fun PlayerScreen(
                     // 让 VM 内部的 isCompleted 判定成立，95% 与跳片尾两条来源共用同一落点
                     if (!completedReported) {
                         completedReported = true
-                        onProgress(durationMs, durationMs)
+                        onProgress(markDurMs, markDurMs)
                     }
                     onEnded()
                 }
 
-                if (!completedReported && IntroOutroRules.isCompleted(positionMs, durationMs)) {
+                if (!completedReported && IntroOutroRules.isCompleted(positionMs, markDurMs)) {
                     completedReported = true
-                    onProgress(positionMs, durationMs)
+                    onProgress(positionMs, markDurMs)
                 }
             }
 
@@ -1165,7 +1208,8 @@ fun PlayerScreen(
                             onDragEnd = {
                                 if (axis == 1) {
                                     if (targetMs != startMs) {
-                                        engine.seekTo(targetMs)
+                                        // 拖动预览是整集时间，引擎只认片内位置
+                                        engine.seekTo((targetMs - segBaseNow).coerceAtLeast(0L))
                                         positionMs = targetMs
                                     }
                                     // 浮层不立刻收：松手后还要让用户看清最终落点，
@@ -1181,7 +1225,7 @@ fun PlayerScreen(
                                 if (axis == 1) {
                                     dragSeeking = false
                                     seekPreviewVisible = false
-                                    positionMs = engine.positionMs
+                                    positionMs = segBaseNow + engine.positionMs
                                 }
                                 if (axis == 2) levelTick++
                                 axis = 0
@@ -1326,7 +1370,7 @@ fun PlayerScreen(
                 },
                 onSeekCommit = { ms ->
                     dragSeeking = false
-                    engine.seekTo(ms)
+                    engine.seekTo((ms - segBaseNow).coerceAtLeast(0L))
                     positionMs = ms
                 },
                 onOpenPanel = { next ->

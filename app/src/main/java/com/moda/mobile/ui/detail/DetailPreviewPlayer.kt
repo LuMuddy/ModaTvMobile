@@ -250,6 +250,11 @@ fun DetailPreviewPlayer(
     episodes: List<Episode> = emptyList(),
     onSelectEpisode: (Episode) -> Unit = {},
     /**
+     * 分片档：当前片播完、请求接下一片。由 VM 换地址 + 片号 +1，播放器按新 url 重建引擎。
+     * 普通整片不调用（[DetailPreview.isSeg] 为 false 时这一段不存在）。
+     */
+    onSegmentEnded: () -> Unit = {},
+    /**
      * 全屏「清晰度」面板的档位表：与正在播的地址同一来源（VM 的 detailPreviewTiers）。
      * 空 = 这一集拿不到档位表，面板如实显示"无可选"，不摆一排按不动的按钮。
      */
@@ -310,6 +315,15 @@ fun DetailPreviewPlayer(
     // Exo 必须显式知道 MIME：m3u8 当 MP4 交给它必然失败。按后缀判（去掉 query 再判），
     // 这样"直链为空、地址本身就是 HLS"那条路也自动走对
     val useHls = playUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+
+    // ---- 分片档（普通整片 segIsSeg=false，下面换算全退化成恒等）----
+    // 小屏同样是「老片分片档静默拼成一集」：片内进度换算成整集显示，播完一片自动接下一片。
+    val segIsSeg = preview?.isSeg == true
+    val segDurs = preview?.segDurs ?: emptyList()
+    val segIndex = preview?.seg ?: 1
+    val segTotal = preview?.segTotal ?: 0
+    val segBaseMs = if (segIsSeg) segOffsetMsOf(segDurs, segIndex) else 0L
+    val segWholeMs = if (segIsSeg && segDurs.size >= segTotal) (segDurs.sum() * 1000).toLong() else 0L
 
     var attempt by remember(primaryUrl) { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf(false) }
@@ -440,6 +454,8 @@ fun DetailPreviewPlayer(
     val volumeNow by rememberUpdatedState(volume)
     val positionNow by rememberUpdatedState(positionMs)
     val durationNow by rememberUpdatedState(durationMs)
+    // 手势回调只随指针重启；换片会改 segBaseMs，捕获旧值会让第 2 片的拖动按第 1 片偏移 seek
+    val segBaseNow by rememberUpdatedState(segBaseMs)
     val preferHlsNow by rememberUpdatedState(preferHls)
     val hlsNow by rememberUpdatedState(hlsUrl)
     // 自动连播要读"此刻"的集数表 / 集号 / 回调：Listener 只在换引擎时重建，
@@ -447,6 +463,13 @@ fun DetailPreviewPlayer(
     val episodesNow by rememberUpdatedState(episodes)
     val episodeIndexNow by rememberUpdatedState(episodeIndex)
     val onSelectEpisodeNow by rememberUpdatedState(onSelectEpisode)
+    // 分片接片要读"此刻"的进度状态与回调（Listener 只在换引擎时重建）
+    val previewNow by rememberUpdatedState(preview)
+    val onSegmentEndedNow by rememberUpdatedState(onSegmentEnded)
+    // 分片去重：同一集同一片只处理一次结束。指纹带集号，换集后第 1 片自然能再触发；
+    // 换片不需要复位（片号不同，指纹自然不同）——在换地址时清空反而会让旧引擎的迟到
+    // onEnded 被当成新一片的结束、多跳一片。
+    var endedSegKey by remember { mutableStateOf<String?>(null) }
 
     fun applyBrightness(value: Float) {
         brightness = value
@@ -554,6 +577,15 @@ fun DetailPreviewPlayer(
 
             override fun onEnded() {
                 setPlayingState(false)
+                // 分片档：还有下一片就只是换片，不是整集播完（也不该跳下一集）
+                val p = previewNow
+                if (p != null && p.isSeg && p.seg < p.segTotal) {
+                    val key = p.episodeIndex.toString() + "#" + p.seg
+                    if (endedSegKey == key) return
+                    endedSegKey = key
+                    onSegmentEndedNow()
+                    return
+                }
                 // 多集自动连播：小窗 / 页内全屏 / 独立播放页三处同一套口径
                 //（用户明确要求「所有播放界面」都连播，所以这里不再按 fullscreen 分支）。
                 // 下一集仍然走页面的既有出口 onSelectEpisode：本页换片源、保持当前布局，
@@ -755,8 +787,9 @@ fun DetailPreviewPlayer(
     LaunchedEffect(engine) {
         val e = engine ?: return@LaunchedEffect
         while (true) {
-            if (!scrubbing && !swipeSeeking) positionMs = e.positionMs
-            durationMs = e.durationMs
+            // 引擎给的是片内进度；显示与弹幕窗口统一用整集时间（普通整片换算恒等）
+            if (!scrubbing && !swipeSeeking) positionMs = segBaseMs + e.positionMs
+            durationMs = if (segWholeMs > 0L) segWholeMs else e.durationMs
             delay(500)
         }
     }
@@ -1049,12 +1082,13 @@ fun DetailPreviewPlayer(
                                 1 -> {
                                     if (lifted) {
                                         if (seekTargetMs != seekStartMs) {
-                                            engine?.seekTo(seekTargetMs)
+                                            // 拖动预览是整集时间，引擎只认片内位置
+                                            engine?.seekTo((seekTargetMs - segBaseNow).coerceAtLeast(0L))
                                             positionMs = seekTargetMs
                                         }
                                     } else {
                                         // 被系统打断：丢弃预览值，轮询下一拍会跟回引擎位置
-                                        positionMs = engine?.positionMs ?: positionMs
+                                        positionMs = segBaseNow + (engine?.positionMs ?: 0L)
                                     }
                                     swipeSeeking = false
                                 }
@@ -1220,7 +1254,7 @@ fun DetailPreviewPlayer(
                         },
                         // 松手才 seek：拖动中每帧 seek 会把播放器拖死（与全屏页同规矩）
                         onValueChangeFinished = {
-                            engine?.seekTo(scrubMs)
+                            engine?.seekTo((scrubMs - segBaseMs).coerceAtLeast(0L))
                             positionMs = scrubMs
                             scrubbing = false
                             touchControls()
@@ -1311,7 +1345,7 @@ fun DetailPreviewPlayer(
                     // 拖动预览由 PlayerBottomBar 自己画（它内部有 dragging 状态），这里只重置收起计时
                     onSeekPreview = { touchControls() },
                     onSeekCommit = { ms ->
-                        engine?.seekTo(ms)
+                        engine?.seekTo((ms - segBaseMs).coerceAtLeast(0L))
                         positionMs = ms
                         touchControls()
                     },
@@ -1895,4 +1929,11 @@ private fun LevelIndicator(kind: LevelKind, value: Float, modifier: Modifier = M
             }
         }
     }
+}
+
+/** 前 [seg]-1 片累计时长（ms），与 MainViewModel / 播放页的分片换算同一口径 */
+private fun segOffsetMsOf(segs: List<Double>, seg: Int): Long {
+    var sum = 0.0
+    for (i in 0 until (seg - 1).coerceAtLeast(0).coerceAtMost(segs.size)) sum += segs[i]
+    return (sum * 1000).toLong()
 }

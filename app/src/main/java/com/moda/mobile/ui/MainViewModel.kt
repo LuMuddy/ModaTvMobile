@@ -121,6 +121,15 @@ sealed interface PlayerUi {
         val startPositionMs: Long,
         // 选集浮层用的集数表；默认空表，不影响其它构造点
         val episodes: List<Episode> = emptyList(),
+        // ---- 分片档状态（普通整片 isSeg=false，其余字段不参与）----
+        /** 当前档位是否分片档（fc>1）。false 时保持整片老行为，不显示任何分片 UI */
+        val isSeg: Boolean = false,
+        /** 当前正在播第几片（1 起） */
+        val seg: Int = 1,
+        /** 总片数（= fc） */
+        val segTotal: Int = 0,
+        /** 每片时长（秒），用于把片内进度换算成整集进度 */
+        val segDurs: List<Double> = emptyList(),
         /**
          * 「正在换集」：旧画面还挂在屏幕上，新地址还没到手。
          *
@@ -188,6 +197,15 @@ data class DetailPreview(
     val hlsUrl: String?,
     /** 这一集在集数表里的 0 起下标（与 Episode.index 同一口径） */
     val episodeIndex: Int,
+    // ---- 分片档（普通整片 isSeg=false，其余字段不参与）----
+    /** 当前档位是否分片档（fc>1）。false 时小屏按整片老行为播 */
+    val isSeg: Boolean = false,
+    /** 当前正在播第几片（1 起） */
+    val seg: Int = 1,
+    /** 总片数（= fc） */
+    val segTotal: Int = 0,
+    /** 每片时长（秒），用于把小屏的片内进度换算成整集进度 */
+    val segDurs: List<Double> = emptyList(),
 )
 
 /**
@@ -537,6 +555,15 @@ class MainViewModel(private val app: Context) : ViewModel() {
 
     /** 已经处理过「播放结束」的 vid：片尾标记与 ExoPlayer 结束事件各来一次，必须只认一次 */
     private var endedVid: String? = null
+
+    /**
+     * 分片档「这一片已处理过结束」的指纹（vid#seg）。
+     *
+     * 分片档每一片播完都会回调 onEnded，但同属一集，不能复用 [endedVid] 的去重
+     * （那会让第 2 片永远等不到「结束」事件而被当成整集播完）。用 vid#seg 精确到片，
+     * 换片后指纹自然变化；换集/重进在 startPlayer 里清空。
+     */
+    private var endedSegKey: String? = null
 
     /**
      * 本次播放会话里已经结算过「看完」的 vid。
@@ -1451,7 +1478,10 @@ class MainViewModel(private val app: Context) : ViewModel() {
                 // 高亮的那一档必须与正在播的地址同一来源
                 detailPreviewTiers = info.tiers
                 detailPreviewTier = tier
-                val link = Repo.playLink(tier)
+                // 小屏从这一集的第 1 片起播（详情页预览不续断点，整集从头看）；
+                // 分片档签第 1 片，整片档 seg=-1。后续片由 advanceDetailPreviewSegment 接。
+                val isSeg = tier.isSegmented
+                val link = Repo.playLinkSeg(tier, if (isSeg) 1 else -1)
                 // 直链优先、HLS 兜底：没有 MP4 时把 HLS 当地址播，播放器自己按后缀判流类型
                 val primary = link.url.ifBlank { link.hlsUrl }
                 if (primary.isBlank()) {
@@ -1462,6 +1492,10 @@ class MainViewModel(private val app: Context) : ViewModel() {
                     url = primary,
                     hlsUrl = link.hlsUrl.ifBlank { null },
                     episodeIndex = episode.index,
+                    isSeg = isSeg,
+                    seg = 1,
+                    segTotal = if (isSeg) tier.segCount else 0,
+                    segDurs = if (isSeg) tier.segs else emptyList(),
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1497,13 +1531,22 @@ class MainViewModel(private val app: Context) : ViewModel() {
         val token = ++detailPreviewToken
         detailPreviewJob = viewModelScope.launch {
             try {
-                val link = Repo.playLink(tier)
+                // 小屏切档会重建引擎、从头播这一集（既有行为），所以分片档也从第 1 片起
+                val isSeg = tier.isSegmented
+                val link = Repo.playLinkSeg(tier, if (isSeg) 1 else -1)
                 val primary = link.url.ifBlank { link.hlsUrl }
                 if (primary.isBlank()) {
                     detailPreviewError = AppError.EmptyPlayUrl
                     return@launch
                 }
-                detailPreview = base.copy(url = primary, hlsUrl = link.hlsUrl.ifBlank { null })
+                detailPreview = base.copy(
+                    url = primary,
+                    hlsUrl = link.hlsUrl.ifBlank { null },
+                    isSeg = isSeg,
+                    seg = 1,
+                    segTotal = if (isSeg) tier.segCount else 0,
+                    segDurs = if (isSeg) tier.segs else emptyList(),
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1511,6 +1554,45 @@ class MainViewModel(private val app: Context) : ViewModel() {
                 if (detailPreviewToken == token) detailPreviewError = e.toAppError()
             } finally {
                 if (detailPreviewToken == token) detailPreviewLoading = false
+            }
+        }
+    }
+
+    /**
+     * 详情页小屏：分片档当前片播完，接下一片。
+     *
+     * 与全屏 [advanceSegment] 同一条思路，但小屏不写历史、不判完成——
+     * 这里只换地址、把第几片 +1，播放器按新 url 重建引擎从片头起播。
+     * 到了最后一集片，播放器会走它自己的 onEnded 连播下一集（见 DetailPreviewPlayer）。
+     */
+    fun advanceDetailPreviewSegment() {
+        val base = detailPreview ?: return
+        val tier = detailPreviewTier ?: return
+        if (!base.isSeg || base.seg >= base.segTotal) return
+        val next = base.seg + 1
+        detailPreviewJob?.cancel()
+        val token = ++detailPreviewToken
+        detailPreviewJob = viewModelScope.launch {
+            try {
+                val link = Repo.playLinkSeg(tier, next)
+                val primary = link.url.ifBlank { link.hlsUrl }
+                if (primary.isBlank()) {
+                    detailPreviewError = AppError.EmptyPlayUrl
+                    return@launch
+                }
+                val now = detailPreview ?: return@launch
+                // 期间换了集/换了档的结果优先，这一次的旧请求不许覆盖
+                if (now.episodeIndex != base.episodeIndex) return@launch
+                detailPreview = now.copy(
+                    url = primary,
+                    hlsUrl = link.hlsUrl.ifBlank { null },
+                    seg = next,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "详情页下一片直链失败：${e.message}")
+                if (detailPreviewToken == token) detailPreviewError = e.toAppError()
             }
         }
     }
@@ -1845,6 +1927,8 @@ class MainViewModel(private val app: Context) : ViewModel() {
         lastWriteAt = 0L
         // 换集/重进都要重新允许「播放结束」处理：旧 vid 的去重位不能带到新的播放会话
         endedVid = null
+        // 分片去重位同理：换集后第 1 片必须能正常处理结束
+        endedSegKey = null
         // 完成结算的去重位同样要清：同一集重播必须能重新判定完成
         completedVids.clear()
         playerJob = viewModelScope.launch {
@@ -1858,10 +1942,18 @@ class MainViewModel(private val app: Context) : ViewModel() {
                 playTitle = series.title.ifBlank { title }
                 // b) 档位 + 整片 hls
                 val info = Repo.episodeInfo(dest.vid)
+                // b1) 分片续播：历史里记过 fno+seg 且是同一集时，优先用那一档、从那一片续起。
+                //     找不到该档（被黑名单剔除 / 片源变化）就退回「选最佳档 + 第 1 片」。
+                val saved = readHistory(dest.cid)
+                val savedTier = if (saved != null && saved.episodeIndex == episodeIndex && saved.fno.isNotBlank()) {
+                    info.tiers.firstOrNull { it.fno == saved.fno }
+                } else {
+                    null
+                }
                 // c) 没有可用档位就是错误态；硬造一个档位只会得到空直链。
                 //    这里直接落错误态而不是抛异常：需要的只是 AppError.NoVideo 这个分类，
                 //    异常文本除了进日志没有第二个去处
-                val tier = Repo.pickBestTier(info.tiers)
+                val tier = savedTier ?: Repo.pickBestTier(info.tiers)
                 if (tier == null) {
                     Log.w("MainViewModel", "没有可用的清晰度，无法播放：${dest.vid}")
                     // 切集失败照样落错误态（VIP / 预告就是这样）：这一屏必须给出重试入口，
@@ -1869,12 +1961,33 @@ class MainViewModel(private val app: Context) : ViewModel() {
                     player = PlayerUi.Error(AppError.NoVideo)
                     return@launch
                 }
-                // d) 档位换直链
-                val link = Repo.playLink(tier)
+                val isSeg = tier.isSegmented
+                // 起始片与片内进度：历史里存的是**整集**位置，续播时再换回「第几片+片内偏移」，
+                // 这样所有对用户可见的时间（历史/详情「继续播放」）都是整集口径，看不出分片。
+                var seg = 1
+                var startPos = 0L
+                if (isSeg) {
+                    if (saved != null && saved.episodeIndex == episodeIndex && saved.fno == tier.fno &&
+                        saved.positionMs > 0L
+                    ) {
+                        val (s, off) = locateSeg(tier.segs, saved.positionMs)
+                        seg = s
+                        startPos = (saved.positionMs - off).coerceAtLeast(0L)
+                    }
+                } else {
+                    startPos = if (saved != null && saved.episodeIndex == episodeIndex) {
+                        saved.positionMs.coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                }
+                // d) 档位换直链（分片档签第 seg 片，整片档 seg=-1）
+                val link = Repo.playLinkSeg(tier, if (isSeg) seg else -1)
                 // e) 弹幕不再等在这里。旧实现要等一整段弹幕回来才发 Ready，
                 //    后端一慢起播就跟着慢（而 30 分钟区间必然被拒，等于白等一场）。
                 //    现在只算一下起播位置，Ready 立刻发出，弹幕窗口随后异步装（见 ensureDanmakuWindow）。
-                val startPos = resumePosition(dest.cid, episodeIndex)
+                //    分片档弹幕走整集时间轴：片内进度加上前面各片时长，第 3 片才能取到整集第 10 分钟后的弹幕
+                val dmStart = if (isSeg) segOffsetMs(tier.segs, seg) + startPos else startPos
                 player = PlayerUi.Ready(
                     cid = dest.cid,
                     vid = dest.vid,
@@ -1888,10 +2001,14 @@ class MainViewModel(private val app: Context) : ViewModel() {
                     selectedTier = tier,
                     startPositionMs = startPos,
                     episodes = series.episodes,
+                    isSeg = isSeg,
+                    seg = seg,
+                    segTotal = if (isSeg) tier.segCount else 0,
+                    segDurs = if (isSeg) tier.segs else emptyList(),
                 )
                 // 画面已经在路上，弹幕只是补在后面：起播路径上不存在任何弹幕 await。
                 // force = true：换集后位置可能和上一集一模一样，不能靠位置判断要不要装。
-                ensureDanmakuWindow(dest.vid, startPos, force = true)
+                ensureDanmakuWindow(dest.vid, dmStart, force = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2005,20 +2122,42 @@ class MainViewModel(private val app: Context) : ViewModel() {
         previewDanmakuWindowStart = DANMAKU_NOT_LOADED
     }
 
-    /** 只有同一集的断点才值得续播，换集从头开始 */
-    private suspend fun resumePosition(cid: String, episodeIndex: Int): Long {
-        val entry = try {
+    /** 读一条历史（失败当作没有），分片续播与整片续播都靠它取断点 */
+    private suspend fun readHistory(cid: String): LibraryEntry? {
+        if (cid.isBlank()) return null
+        return try {
             history.get(cid)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             null
         }
-        return if (entry != null && entry.episodeIndex == episodeIndex) {
-            entry.positionMs.coerceAtLeast(0L)
-        } else {
-            0L
+    }
+
+    /** 前 [seg]-1 片累计时长（ms）。片号从 1 起；segs 不足时返回 0 */
+    private fun segOffsetMs(segs: List<Double>, seg: Int): Long {
+        var sum = 0.0
+        for (i in 0 until (seg - 1).coerceAtLeast(0).coerceAtMost(segs.size)) sum += segs[i]
+        return (sum * 1000).toLong()
+    }
+
+    /** 整集总时长（ms）：所有片时长求和；segs 为空时返回 0 */
+    private fun segTotalMs(segs: List<Double>): Long = (segs.sum() * 1000).toLong()
+
+    /**
+     * 把整集进度 locMs 映射到分片档的 (片号, 片内偏移)。
+     * 用于切档位时不丢当前进度；segs 为空时退回第 1 片从头。
+     */
+    private fun locateSeg(segs: List<Double>, locMs: Long): Pair<Int, Long> {
+        if (segs.isEmpty()) return 1 to 0L
+        var acc = 0L
+        for ((i, d) in segs.withIndex()) {
+            val dur = (d * 1000).toLong()
+            if (locMs < acc + dur) return (i + 1) to acc
+            acc += dur
         }
+        val lastDur = (segs.last() * 1000).toLong()
+        return segs.size to (acc - lastDur).coerceAtLeast(0L)
     }
 
     /**
@@ -2034,30 +2173,58 @@ class MainViewModel(private val app: Context) : ViewModel() {
     /**
      * 换档位：PlayerScreen 以 url 为 key 重建播放器，所以这里必须把当前进度当作
      * 新的 startPositionMs 传回去，否则切一次清晰度就回到片头。
+     *
+     * 分片档要额外处理：整集进度先换算成「目标档位的第几片 + 片内偏移」，
+     * 否则从整片档切到分片档会从第 1 片 0 秒重来。
      */
     fun changeTier(tier: Tier) {
         val snapshot = player as? PlayerUi.Ready ?: return
         if (snapshot.selectedTier?.fno == tier.fno && snapshot.selectedTier.fn == tier.fn) return
-        val resumeAt = lastPosMs.coerceAtLeast(0L)
+        // lastPosMs 是整集进度（播放页统一用整集时间上报）
+        val wholePos = lastPosMs.coerceAtLeast(0L)
+        // 换档会改变片号，旧的「某片已结束」去重位不能带过去
+        endedSegKey = null
         // 先更新选中态，底部清晰度面板的按钮立刻有反馈，旧播放流继续跑，等新地址到了再换
         player = snapshot.copy(selectedTier = tier)
         playerJob?.cancel()
         playerJob = viewModelScope.launch {
             try {
-                val link = Repo.playLink(tier)
+                val newIsSeg = tier.isSegmented
+                val targetSeg: Int
+                val startPos: Long
+                if (newIsSeg) {
+                    val (s, off) = locateSeg(tier.segs, wholePos)
+                    targetSeg = s
+                    startPos = (wholePos - off).coerceAtLeast(0L)
+                } else {
+                    targetSeg = 1
+                    startPos = wholePos
+                }
+                val link = Repo.playLinkSeg(tier, if (newIsSeg) targetSeg else -1)
                 val now = player as? PlayerUi.Ready ?: return@launch
+                if (now.selectedTier?.fn != tier.fn) return@launch
                 player = now.copy(
                     url = link.url,
                     hlsUrl = link.hlsUrl.ifBlank { null },
-                    startPositionMs = resumeAt,
+                    startPositionMs = startPos,
+                    isSeg = newIsSeg,
+                    seg = targetSeg,
+                    segTotal = if (newIsSeg) tier.segCount else 0,
+                    segDurs = if (newIsSeg) tier.segs else emptyList(),
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // 期间用户可能已经离开播放页，此时不能再把已销毁的播放状态写回去
                 val now = player as? PlayerUi.Ready ?: return@launch
-                // 新档位拿不到直链就退回上一档，别把已能播的画面弄丢
-                player = now.copy(selectedTier = snapshot.selectedTier)
+                // 新档位拿不到直链就退回上一档（连同分片状态一起回滚），别把已能播的画面弄丢
+                player = now.copy(
+                    selectedTier = snapshot.selectedTier,
+                    isSeg = snapshot.isSeg,
+                    seg = snapshot.seg,
+                    segTotal = snapshot.segTotal,
+                    segDurs = snapshot.segDurs,
+                )
             }
         }
     }
@@ -2066,14 +2233,14 @@ class MainViewModel(private val app: Context) : ViewModel() {
 
     /**
      * 播放页切集：与连播走同一条路——替换栈顶的播放路由而不是压栈，
-     * 返回键仍然一步回到详情。换集一律从片头起播：resumePosition 只在
-     * 历史里的 episodeIndex 与目标集一致时才给断点，换集自然得到 0。
+     * 返回键仍然一步回到详情。换集一律从片头起播（历史断点只对同一集有意义）。
+     * 若目标集是分片档，[startPlayer] 会从第 1 片开始并复位分片状态。
      */
     fun selectEpisodeFromPlayer(cid: String, episode: Episode) {
         val snapshot = player as? PlayerUi.Ready ?: return
         if (snapshot.episodeIndex == episode.index && snapshot.vid == episode.vid) return
-        // 切走前把这一集的进度落盘，否则这一集的观看位置会丢
-        writeHistory(snapshot)
+        // 切走前把这一集的进度落盘，否则这一集的观看位置会丢；已结算的集不写回历史
+        if (!completedVids.contains(snapshot.vid)) writeHistory(snapshot)
         val dest = Dest.Player(cid, episode.vid, snapshot.title, episode.index)
         if (stack.lastOrNull() is Dest.Player) stack[stack.lastIndex] = dest else stack.add(dest)
         startPlayer(dest)
@@ -2088,6 +2255,8 @@ class MainViewModel(private val app: Context) : ViewModel() {
      */
     fun onProgress(positionMs: Long, durationMs: Long) {
         val snapshot = player as? PlayerUi.Ready ?: return
+        // 播放页上报的是**整集时间**（分片档由播放页把片内进度加上前几片时长），
+        // 所以 lastPosMs/lastDurMs 统一按整集口径存，完成线与弹幕窗口都直接可用。
         if (positionMs > 0L) lastPosMs = positionMs
         if (durationMs > 0L) lastDurMs = durationMs
         // 弹幕窗口只由这里驱动（进度每秒上报一次，seek 后的第一次上报也走它），
@@ -2098,7 +2267,7 @@ class MainViewModel(private val app: Context) : ViewModel() {
         // 完成线一过就立刻结算，不等 5 秒节流窗口：这一瞬间之后就不再写历史了，
         // 拖到下一个窗口可能永远等不到（用户正好在 95% 处退出播放页）
         if (IntroOutroRules.isCompleted(lastPosMs, lastDurMs)) {
-            markCompletedByProgress(snapshot)
+            markCompletedByProgress(snapshot, lastDurMs)
             return
         }
         // 已结算过的这一集不许再写回历史：markCompleted 刚把它从历史里删掉，
@@ -2118,7 +2287,7 @@ class MainViewModel(private val app: Context) : ViewModel() {
         // 与 onProgress 同一条闸门：已结算的集不该在退出时又被写回历史
         if (completedVids.contains(snapshot.vid)) return
         if (IntroOutroRules.isCompleted(lastPosMs, lastDurMs)) {
-            markCompletedByProgress(snapshot)
+            markCompletedByProgress(snapshot, lastDurMs)
             return
         }
         writeHistory(snapshot)
@@ -2127,8 +2296,11 @@ class MainViewModel(private val app: Context) : ViewModel() {
     /**
      * 进度达标的结算。同一个 vid 只结算一次（见 [completedVids]），
      * 播放器每秒一次的上报不会在这里堆出几十次写盘。
+     *
+     * [durationMs] 必须是**整集**时长：分片档调用方传的是各片时长之和，
+     * 这样「已看完」条目里的进度与片长才是同一个口径。
      */
-    private fun markCompletedByProgress(snapshot: PlayerUi.Ready) {
+    private fun markCompletedByProgress(snapshot: PlayerUi.Ready, durationMs: Long) {
         if (!completedVids.add(snapshot.vid)) return
         Log.i("MainViewModel", "达到完成线：${snapshot.title} 第 ${snapshot.episodeIndex + 1} 集")
         markCompleted(
@@ -2137,11 +2309,19 @@ class MainViewModel(private val app: Context) : ViewModel() {
             title = playTitle.ifBlank { snapshot.title },
             cover = covers[snapshot.cid].orEmpty(),
             episodeIndex = snapshot.episodeIndex,
-            durationMs = lastDurMs,
+            durationMs = durationMs,
         )
     }
 
     private fun writeHistory(snapshot: PlayerUi.Ready) {
+        // 分片档：durationMs 存整集时长。positionMs 存**整集**位置（历史里统一整集口径）；
+        // 另存 fno+seg 才能续回同一条直链、换算回「第几片+片内偏移」。
+        val isSeg = snapshot.isSeg
+        val durMs = if (isSeg && snapshot.segDurs.size >= snapshot.segTotal) {
+            segTotalMs(snapshot.segDurs)
+        } else {
+            lastDurMs
+        }
         // 快照在进协程前就取好：协程真正跑起来时 lastPosMs 可能已经被下一次回调改掉
         val entry = LibraryEntry(
             cid = snapshot.cid,
@@ -2150,8 +2330,10 @@ class MainViewModel(private val app: Context) : ViewModel() {
             cover = "",
             episodeIndex = snapshot.episodeIndex,
             positionMs = lastPosMs,
-            durationMs = lastDurMs,
+            durationMs = durMs,
             updatedAt = System.currentTimeMillis(),
+            fno = if (isSeg) snapshot.selectedTier?.fno.orEmpty() else "",
+            seg = if (isSeg) snapshot.seg else 0,
         )
         // 新一轮播放开始前，把已知封面挂上；真正取封面放后台，不挡记录落盘
         val known = covers[snapshot.cid].orEmpty()
@@ -2168,7 +2350,46 @@ class MainViewModel(private val app: Context) : ViewModel() {
     }
 
     /**
+     * 分片档「当前片播完、切下一片」。
+     *
+     * 只换 url（播放页按 url 重建引擎），片号 +1、片内进度归零；弹幕按整集时间轴继续。
+     */
+    private fun advanceSegment(snapshot: PlayerUi.Ready) {
+        val key = snapshot.vid + "#" + snapshot.seg
+        if (endedSegKey == key) return
+        endedSegKey = key
+        // 先把这一片的进度落盘，再切下一片（否则这一片最后几秒会丢）
+        if (!completedVids.contains(snapshot.vid)) writeHistory(snapshot)
+        val tier = snapshot.selectedTier ?: return
+        val next = snapshot.seg + 1
+        lastPosMs = 0L
+        lastDurMs = 0L
+        resetDanmakuWindow()
+        playerJob?.cancel()
+        playerJob = viewModelScope.launch {
+            try {
+                val link = Repo.playLinkSeg(tier, next)
+                val now = player as? PlayerUi.Ready ?: return@launch
+                if (now.vid != snapshot.vid || !now.isSeg || now.seg != snapshot.seg) return@launch
+                player = now.copy(
+                    url = link.url,
+                    hlsUrl = null,
+                    startPositionMs = 0L,
+                    seg = next,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "下一片直链失败（${tier.fn}#$next）：${e.message}")
+                player = PlayerUi.Error(e.toAppError())
+            }
+        }
+    }
+
+    /**
      * 自动连播；已经是最后一集就退回进入播放页之前的那一页。
+     *
+     * 分片档先判断「还有下一片吗」：有就切下一片，没有（或普通整片）才走连播。
      *
      * 去重是必须的：片尾标记命中会主动调一次 onEnded，ExoPlayer 真播完又会回调一次，
      * 两次都放行的话同一集会被连跳两集（最后一集则会连 pop 两层）。
@@ -2176,10 +2397,15 @@ class MainViewModel(private val app: Context) : ViewModel() {
      */
     fun onEnded() {
         val snapshot = player as? PlayerUi.Ready ?: return
+        // 分片档：还没到最后一集片就只是换片，不是整集播完
+        if (snapshot.isSeg && snapshot.seg < snapshot.segTotal) {
+            advanceSegment(snapshot)
+            return
+        }
         if (endedVid == snapshot.vid) return
         endedVid = snapshot.vid
-        // 连播会立刻覆写 player 状态，先把这一集的进度落盘
-        writeHistory(snapshot)
+        // 连播会立刻覆写 player 状态，先把这一集的进度落盘；已结算的集不写回历史
+        if (!completedVids.contains(snapshot.vid)) writeHistory(snapshot)
         val next = episodes.firstOrNull { it.index == snapshot.episodeIndex + 1 }
         if (next == null) {
             pop()

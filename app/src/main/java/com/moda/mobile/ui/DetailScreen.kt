@@ -183,6 +183,8 @@ fun DetailScreen(
     previewTier: Tier? = null,
     /** 切档：只换地址，播放器按新 url 换源；面板与底栏都由播放器自己画 */
     onSelectPreviewTier: (Tier) -> Unit = {},
+    /** 分片档：小屏当前片播完，请求接下一片（VM 换地址 + 片号 +1） */
+    onAdvancePreviewSegment: () -> Unit = {},
     /** 离开页面清掉；引擎与投屏由 [DetailPreviewPlayer] 自己的 onDispose 收尾 */
     onClearPreview: () -> Unit = {},
     /** 小屏的弹幕窗口（VM 的 previewDanmakuWindow）：只喂给顶部那一格播放器 */
@@ -632,6 +634,8 @@ fun DetailScreen(
                     ),
                 )
             },
+            // 分片档：当前片播完接下一片（与整集连播分开，走 VM 的换片出口）
+            onSegmentEnded = onAdvancePreviewSegment,
             // 弹幕：窗口按「小屏真的在放的那一集」装（vid 见上面的 previewVid），
             // 位置由播放器自己的轮询驱动
             // 全屏「清晰度」面板：档位表/当前档/切档出口都从这里进播放器，
