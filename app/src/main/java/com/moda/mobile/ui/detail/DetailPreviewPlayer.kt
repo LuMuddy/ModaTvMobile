@@ -146,6 +146,17 @@ private val CornerTouchSize = 44.dp
 private val PreviewControlsBottomInset = 64.dp
 
 /**
+ * 小屏卡片里弹幕字号的缩放系数。
+ *
+ * 弹幕字号档位是按**全屏**标定的：全屏是横屏铺满，播放器高度≈屏宽；小屏卡片固定
+ * 16:9、宽也等于屏宽，高度只有「屏宽 × 9/16」。同一个 sp 直接搬过来，字会占掉
+ * 小屏画面 16/9 倍的高度——看着像连升两档，轨道也被挤得只剩两三条。
+ * 纯按比例是 9/16（约 0.56），但实测小屏上略嫌小；抬到 5/8（约 0.63）取个可读性，
+ * 既比全屏原始字号小一截，又能看清，不挤轨道。
+ */
+private const val PreviewDanmakuScale = 5f / 8f
+
+/**
  * 手指移动超过这个距离才算拖动（横滑 seek / 纵滑亮度音量），小于它仍然判单击。
  *
  * 6dp 刻意**低于**系统的 touchSlop（手机上约 8dp）：这一格嵌在详情页的 LazyVerticalGrid 里，
@@ -974,7 +985,8 @@ fun DetailPreviewPlayer(
                 else -> PreviewControlsBottomInset
             },
             enabled = danmakuEnabled,
-            fontSizeSp = settings.danmakuSizeSp,
+            // 小屏卡片按 5/8 缩字号；页内全屏是横屏铺满，与设置页标定的口径一致，不缩
+            fontSizeSp = if (fullscreen) settings.danmakuSizeSp else settings.danmakuSizeSp * PreviewDanmakuScale,
             topRatio = settings.topRatio,
             bottomRatio = settings.bottomRatio,
         )
